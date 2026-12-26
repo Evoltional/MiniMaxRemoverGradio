@@ -2,131 +2,92 @@
 """
 video_remover_gradio.py
 =======================
-交互式「视频移动物体消除」Web 界面。
+MiniMax H3 局部重绘 / 物体移除 Gradio 控制台（两段式：先遮罩预览，再自行选择重绘）。
 
-极简流程（一键）：
-  上传视频 → 选一帧 → 在帧上点选「正面点(要移除)」/「负面点(保留)」
-  → 点「🚀 开始任务」：自动生成遮罩(SAM2 前向+后向跟踪) → 自动消除(含 AI 超分)
-  全程在「任务日志」显示：步骤流程、每步耗时、任务总耗时；右侧「当前步骤」与进度条指示进度。
+流程：
+  上传视频 -> 选一帧 -> 点选 绿色(重绘/移除) + 红色(保留)
+  -> 点「开始处理遮罩」：仅运行 SAM2 双向跟踪，生成遮罩视频并预览
+  -> 从「已生成遮罩」中自行选择需要的遮罩，填写提示词
+  -> 点「加入重绘队列」：仅裁剪遮罩区域采样并羽化贴回原帧，后台串行执行
 
-依赖: 已启动的 ComfyUI (默认 http://127.0.0.1:8188)
-运行: python MiniMaxRemoverGradio/video_remover_gradio.py  ->  打开 http://127.0.0.1:7860
-
-路径配置（不再写死）：启动后界面「⚙️ 路径与输出设置」会**自动检测**并填入
-  ComfyUI 根目录 / ffmpeg / Python / ComfyUI 地址；也可手动修改，生成时以框内值为准。
-  同时可设置「最终视频输出目录」与「输出文件名」（生成时自动在尾部加 01/02/03…，如 课程01.mp4）。
-
-性能说明（对照源项目 zibojia minimax-remover）：
-  源项目 578s 的关键不是参数，而是注意力后端 = sageattn + 启用 torch.compile。
-  本环境 sageattention 已就绪，故默认 attention_mode="sageattn"；
-  torch.compile 默认关闭（此前因 Triton 缓存目录缺失会卡死），需在 ComfyUI 启动环境
-  设置 TORCHINDUCTOR_CACHE_DIR 指向可写目录后再在界面勾选「启用 torch.compile」以进一步提速。
+运行：
+  "E:\\Ordrnary\\ComfyUI-aki-v3\\python\\python.exe" src\\video_remover_gradio.py
+  打开 http://127.0.0.1:7860
 """
-
 import json
 import os
-import random
-import re
 import shutil
-import subprocess
 import sys
-import threading
-import time
-import traceback
 import uuid
-
-import numpy as np
-import cv2
-from PIL import Image, ImageDraw
+from functools import partial
 
 import gradio as gr
+import numpy as np
+from PIL import Image, ImageDraw
 
+GRADIO_MAJOR = int((getattr(gr, "__version__", "5") or "5").split(".")[0])
 HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(HERE)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-import video_remover_api as vra
+import src.video_prep as vp
+import src.video_remover_api as vra
+from src.queue_manager import (
+    STATUS_COMPLETED, STATUS_QUEUED, STATUS_RUNNING, QueueManager,
+)
 
-# ----------------------------------------------------------------------------
-# 路径配置（启动时自动检测并填入，可手动修改；不再写死）
-# ----------------------------------------------------------------------------
+CONFIG_PATH = os.path.join(PROJECT_ROOT, "config", "settings.json")
+WORK_DIR = os.path.join(PROJECT_ROOT, "workspace")
 COMFY_ROOT = ""
 OUTPUT_DIR = ""
-WORK_DIR = ""
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 COMFY_API = "http://127.0.0.1:8188"
-client = None
 OUT_DIR = ""
 OUT_NAME = "result"
+client = None
+_qm = None
 
-# 末尾附加帧数：成品视频比原视频多出的帧数（克隆末帧实现）。
-# 例如原片 118 帧 -> 最终成品 119 帧。设为 0 则保持与原片完全一致。
-EXTRA_FRAMES = 1
+# 内部固定预处理参数（不在界面暴露）：不缩小分辨率，仅吸附到 32 的倍数
+# 1280x720 -> 1280x704；显存由 MVEx_SubjectCrop 的 0.35MP 裁剪上限控制
+FIX_MAX_SIDE = 0
+FIX_MAX_FRAMES = 0
 
-# 设置持久化文件：存储 WebUI 中修改的路径/视频/消除参数，每次启动读取。
-CONFIG_PATH = os.path.join(HERE, "settings.json")
+POS_COLOR = (46, 160, 67)
+NEG_COLOR = (220, 54, 54)
+
+DEFAULT_PROMPT = (
+    "Seamlessly remove the masked area, matching the surrounding texture, "
+    "lighting, color and style; keep everything outside the mask unchanged."
+)
 
 
+# ----------------------------------------------------------------------------
+# 路径 / 设置
+# ----------------------------------------------------------------------------
 def auto_detect_paths():
-    """自动检测 ComfyUI 根目录 / ffmpeg / python / ComfyUI 地址。
-    返回 (comfy_root, ffmpeg, python, api)。"""
-    # 1) ComfyUI 根：从本脚本位置向上查找含 comfy/ 或 main.py 的目录
-    comfy_root = ""
-    cur = HERE
-    for _ in range(6):
-        if os.path.isdir(os.path.join(cur, "comfy")) or os.path.isfile(os.path.join(cur, "main.py")):
-            comfy_root = cur
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-    if not comfy_root:
-        comfy_root = os.path.dirname(os.path.dirname(HERE))  # 退路：上两级
-    # 2) ffmpeg（优先 PATH）
-    ffmpeg = shutil.which("ffmpeg") or ""
-    if not ffmpeg:
-        for cand in (r"C:\ffmpeg\bin\ffmpeg.exe", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
-                     "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-            if os.path.exists(cand):
-                ffmpeg = cand
+    comfy_root = r"E:\Ordrnary\ComfyUI-aki-v3\ComfyUI"
+    if not os.path.isdir(comfy_root):
+        comfy_root = ""
+        cur = PROJECT_ROOT
+        for _ in range(6):
+            if os.path.isdir(os.path.join(cur, "comfy")) or os.path.isfile(os.path.join(cur, "main.py")):
+                comfy_root = cur
                 break
-    # 3) python：当前解释器
-    python = sys.executable or ""
-    # 4) ComfyUI 地址
-    api = "http://127.0.0.1:8188"
-    return comfy_root, ffmpeg, python, api
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    ffmpeg = r"D:\ApplicationWithVideo\Tool\VideoEdit\FFmpeg\bin\ffmpeg.EXE"
+    if not os.path.isfile(ffmpeg):
+        ffmpeg = shutil.which("ffmpeg") or ""
+    return comfy_root, ffmpeg, sys.executable or "", "http://127.0.0.1:8188"
 
 
-def apply_paths(comfy_root, ffmpeg, api, out_dir, out_name, create=True):
-    """把检测结果（或手动修改值）写入全局路径变量，并重建 ComfyUI 客户端。"""
-    global COMFY_ROOT, OUTPUT_DIR, WORK_DIR, FFMPEG, FFPROBE, COMFY_API, client, OUT_DIR, OUT_NAME
-    COMFY_ROOT = (comfy_root or "").strip() or os.path.dirname(os.path.dirname(HERE))
-    OUTPUT_DIR = os.path.join(COMFY_ROOT, "output")
-    WORK_DIR = os.path.join(COMFY_ROOT, "gradio_workspace")
-    if create:
-        os.makedirs(WORK_DIR, exist_ok=True)
-        for sub in ("uploads", "previews", "outputs"):
-            os.makedirs(os.path.join(WORK_DIR, sub), exist_ok=True)
-    FFMPEG = (ffmpeg or "").strip() or "ffmpeg"
-    # ffprobe 通常与 ffmpeg 同目录；从 ffmpeg 路径推导，找不到再回退到 PATH/默认名
-    _ffp = FFMPEG.replace("ffmpeg", "ffprobe")
-    FFPROBE = _ffp if (os.path.exists(_ffp) or not shutil.which("ffprobe") is None) else (shutil.which("ffprobe") or "ffprobe")
-    COMFY_API = (api or "").strip() or "http://127.0.0.1:8188"
-    client = vra.ComfyUIClient(COMFY_API)
-    OUT_DIR = (out_dir or "").strip() or os.path.join(WORK_DIR, "outputs")
-    os.makedirs(OUT_DIR, exist_ok=True)
-    OUT_NAME = (out_name or "").strip() or "result"
-
-
-# ----------------------------------------------------------------------------
-# 设置持久化（WebUI 参数 -> settings.json），启动读取
-# ----------------------------------------------------------------------------
 def load_settings():
-    """读取 settings.json，返回 dict；文件不存在/损坏则返回 {}。"""
     try:
-        if os.path.exists(CONFIG_PATH):
+        if os.path.isfile(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
@@ -137,7 +98,6 @@ def load_settings():
 
 
 def save_settings(values):
-    """把当前 UI 参数合并写入 settings.json。返回是否成功。"""
     cur = load_settings()
     cur.update({k: v for k, v in values.items() if v is not None})
     try:
@@ -148,113 +108,38 @@ def save_settings(values):
         return False
 
 
-# 启动时先按检测结果初始化（保证 launch 的 allowed_paths 正确）
+def apply_paths(comfy_root, ffmpeg, api, out_dir, out_name):
+    global COMFY_ROOT, OUTPUT_DIR, WORK_DIR, FFMPEG, FFPROBE, COMFY_API, client, OUT_DIR, OUT_NAME
+    COMFY_ROOT = (comfy_root or "").strip() or r"E:\Ordrnary\ComfyUI-aki-v3\ComfyUI"
+    OUTPUT_DIR = os.path.join(COMFY_ROOT, "output")
+    WORK_DIR = os.path.join(PROJECT_ROOT, "workspace")
+    for sub in ("prep", "masks", "downloads"):
+        os.makedirs(os.path.join(WORK_DIR, sub), exist_ok=True)
+    FFMPEG = (ffmpeg or "").strip() or "ffmpeg"
+    FFPROBE = vp.derive_ffprobe(FFMPEG)
+    COMFY_API = (api or "").strip() or "http://127.0.0.1:8188"
+    client = vra.ComfyUIClient(COMFY_API)
+    OUT_DIR = (out_dir or "").strip() or os.path.join(WORK_DIR, "outputs")
+    os.makedirs(OUT_DIR, exist_ok=True)
+    OUT_NAME = (out_name or "").strip() or "result"
+
+
+def get_qm():
+    global _qm
+    if _qm is None:
+        _qm = QueueManager(WORK_DIR)
+    return _qm
+
+
 _d_root, _d_ff, _d_py, _d_api = auto_detect_paths()
-apply_paths(_d_root, _d_ff, _d_api, "", "removed")
-
-POS_COLOR = (46, 160, 67)     # 正面点 -> 绿
-NEG_COLOR = (220, 54, 54)     # 负面点 -> 红
-
-SAM2_MODEL = "sam2_hiera_base_plus.safetensors"
+_ini = load_settings()
+apply_paths(_ini.get("comfy_root", _d_root), _ini.get("ffmpeg", _d_ff),
+            _ini.get("api", _d_api), _ini.get("out_dir", ""), _ini.get("out_name", "result"))
 
 
 # ----------------------------------------------------------------------------
-# 视频读取
+# 帧绘制 / 点选
 # ----------------------------------------------------------------------------
-def _count_frames_ffprobe(video_path):
-    """用 ffprobe 真正解码统计帧数（比 cv2.CAP_PROP_FRAME_COUNT 可靠，对 VFR/非常规封装也准）。"""
-    try:
-        out = subprocess.run(
-            [FFPROBE, "-v", "error", "-count_frames", "-select_streams", "v:0",
-             "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", video_path],
-            capture_output=True, text=True, timeout=600)
-        v = (out.stdout or "").strip()
-        if v.isdigit():
-            return int(v)
-    except Exception:
-        pass
-    # 回退：逐帧解码（慢但一定准）
-    cap = cv2.VideoCapture(video_path)
-    n = 0
-    while True:
-        ok, _ = cap.read()
-        if not ok:
-            break
-        n += 1
-    cap.release()
-    return n
-
-
-def read_video_meta(video_path):
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cap.release()
-    total = _count_frames_ffprobe(video_path)
-    return total, fps, w, h
-
-
-def scale_video(src, dst, max_size, max_frames, extra_frames=EXTRA_FRAMES):
-    """用 ffmpeg 等比缩放视频到 max_size 以内(短边对齐偶数)，并按 max_frames 均匀降帧率。
-    返回 (实际目标路径, 是否重编码, 真实帧数 real_frames)。
-
-    real_frames = 缩放/降帧后、补齐前的帧数。最终成品帧数 = real_frames + extra_frames。
-    关键：WanVideoEncode 会把 num_frames 向下吸附到 4k+1（((n-1)//4)*4+1），
-    若输入非 4k+1 会丢末尾帧。这里在文件末尾克隆末帧，把输入补齐到
-    >= (real_frames + extra_frames) 的最小 4k+1，使模型精确输出该帧数；
-    后续 run_queue 再裁回 real_frames + extra_frames（即末尾多 1 帧）。
-    返回值始终是补前的真实帧数。
-    """
-    total, fps, w, h = read_video_meta(src)
-    real_frames = total
-    vf = []
-    if max_size and max(w, h) > max_size:
-        if w >= h:
-            vf.append(f"scale={max_size}:-2")
-        else:
-            vf.append(f"scale=-2:{max_size}")
-    if max_frames and total > max_frames:
-        target_fps = fps * max_frames / total
-        vf.append(f"fps={target_fps:.3f}")
-    scaled = bool(vf)
-    if not vf:
-        shutil.copy(src, dst)
-    else:
-        cmd = [FFMPEG, "-y", "-i", src, "-vf", ",".join(vf),
-               "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-c:a", "aac", dst]
-        subprocess.run(cmd, check=True, capture_output=True)
-        real_frames = read_video_meta(dst)[0]
-    # 补齐到 4k+1：WanVideoEncode 的 4k+1 吸附会在末尾丢帧；
-    # 这里把输入补齐到 >= (真实帧数+额外帧数) 的最小 4k+1，使模型精确输出该帧数，
-    # 后续 run_queue 再裁回 (真实帧数+额外帧数)，即末尾比原片多 extra_frames 帧。
-    if real_frames > 1:
-        desired = real_frames + extra_frames
-        m = 4 * ((desired - 1) // 4) + 1
-        if m < desired:
-            m += 4
-        pad = m - real_frames
-        if pad > 0:
-            padded = dst + ".pad.mp4"
-            pcmd = [FFMPEG, "-y", "-i", dst,
-                    "-vf", f"tpad=stop_mode=clone:stop={pad}",
-                    "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                    "-c:a", "copy", padded]
-            subprocess.run(pcmd, check=True, capture_output=True)
-            shutil.move(padded, dst)
-    return dst, scaled, real_frames
-
-
-def extract_frame(video_path, frame_idx):
-    cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_idx))
-    ok, frame = cap.read()
-    cap.release()
-    if not ok:
-        return None
-    return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-
 def draw_points(frame_rgb, pos_points, neg_points):
     img = Image.fromarray(frame_rgb.astype(np.uint8)).convert("RGB")
     d = ImageDraw.Draw(img)
@@ -273,562 +158,73 @@ def draw_points(frame_rgb, pos_points, neg_points):
 
 
 # ----------------------------------------------------------------------------
-# prompt 构建
-# ----------------------------------------------------------------------------
-def _vhs_load_inputs(video):
-    return {
-        "video": video,
-        "force_rate": 0,
-        "custom_width": 0,
-        "custom_height": 0,
-        "frame_load_cap": 0,
-        "skip_first_frames": 0,
-        "select_every_nth": 1,
-        "format": "AnimateDiff",
-    }
-
-
-def build_mask_prompt(video_name, pos_points, neg_points, frame_index, fps, prefix):
-    pos_json = json.dumps([{"x": float(p[0]), "y": float(p[1])} for p in pos_points])
-    neg_json = json.dumps([{"x": float(p[0]), "y": float(p[1])} for p in neg_points])
-    prompt = {
-        "1": {"class_type": "VHS_LoadVideo", "inputs": _vhs_load_inputs(video_name)},
-        "2": {"class_type": "DownloadAndLoadSAM2Model", "inputs": {
-            "model": SAM2_MODEL, "segmentor": "video", "device": "cuda", "precision": "fp16"}},
-        "3": {"class_type": "Sam2VideoSegmentationAddPoints", "inputs": {
-            "sam2_model": ["2", 0],
-            "coordinates_positive": pos_json,
-            "frame_index": int(frame_index),
-            "object_index": 0,
-            "image": ["1", 0],
-            "coordinates_negative": neg_json,
-        }},
-        "4": {"class_type": "Sam2VideoSegmentation", "inputs": {
-            "sam2_model": ["3", 0], "inference_state": ["3", 1], "keep_model_loaded": False}},
-        "5": {"class_type": "MaskToImage", "inputs": {"mask": ["4", 0]}},
-        "6": {"class_type": "VHS_VideoCombine", "inputs": {
-            "images": ["5", 0], "frame_rate": int(round(fps)), "loop_count": 0,
-            "filename_prefix": prefix, "format": "video/h264-mp4",
-            "pingpong": False, "save_output": True}},
-    }
-    return prompt, "6"
-
-
-# 源项目(zibojia minimax-remover)的精确参数，从 output/Remover_00001.png 的 workflow metadata 提取
-WAN_MODEL = "Wan2_1-MiniMaxRemover_1_3B_fp16.safetensors"
-WAN_VAE = "Wan2_1_VAE_bf16.safetensors"
-
-# 超分模型（放在 ComfyUI 的 models/upscale_models/ 下）。默认用已安装的 RealESRGAN_x2plus（2×）；
-# 若想更强可换成 4xNomosWebPhoto_RealPLKSR.pth（4×，需自行下载放入该目录）。
-UPSCALE_MODEL = "RealESRGAN_x2plus.pth"
-
-
-def _image_scale_inputs(image, max_side):
-    """LayerUtility: ImageScaleByAspectRatio V2 —— 按最长边缩放到 max_side（round to 16）"""
-    return {
-        "aspect_ratio": "original",
-        "proportional_width": 1,
-        "proportional_height": 1,
-        "fit": "letterbox",
-        "method": "lanczos",
-        "round_to_multiple": "16",
-        "scale_to_side": "longest",
-        "scale_to_length": int(max_side),
-        "background_color": "#000000",
-        "image": image,
-    }
-
-
-def _wan_encode_inputs(vae, image):
-    return {
-        "enable_vae_tiling": False,
-        "tile_x": 272, "tile_y": 272,
-        "tile_stride_x": 160, "tile_stride_y": 128,
-        "noise_aug_strength": 0.0,
-        "latent_strength": 1.0,
-        "vae": vae,
-        "image": image,
-    }
-
-
-def build_removal_prompt(video_name, mask_abspath, fps, steps, iterations, seed, grow,
-                         blocks_to_swap, context_frames, prefix, max_side=832,
-                         attention_mode="sageattn", use_compile=False,
-                         upscale_model=None, orig_longest=None):
-    """用源项目 WanVideoWrapper 工作流（对照 output/Remover_00001.png）。
-
-    节点链：视频→缩放832→全帧batch；mask→膨胀→分块；SolidMask(0.5)→MaskToImage +
-    ImageCompositeMasked 构造 masked image；WanVideoEncode×2 → MiniMaxRemoverEmbeds →
-    (VAE/Transformer加载+blockswap+attention) → ContextOptions + EnhanceAVideo →
-    Sampler(6步 dpm++_sde cfg1 shift3) → Decode → VideoCombine。
-
-    性能：attention_mode 默认 "sageattn"（源项目同款，比 sdpa 快很多）；use_compile=True 时
-    额外挂 WanVideoTorchCompileSettings（compile_transformer_blocks_only），进一步提速，
-    但需 ComfyUI 启动环境设置可写的 TORCHINDUCTOR_CACHE_DIR，否则会卡死。
-    超分：upscale_model 非空时在解码后插入「UpscaleModelLoader → ImageUpscaleWithModel →
-    ImageScaleByAspectRatio(缩回 orig_longest，即原视频最长边)」，从而输出接近原分辨率且带 AI 细节。
-    """
-    if seed is None or int(seed) < 0:
-        seed = random.randint(0, 2 ** 63 - 1)
-
-    model_inputs = {
-        "model": WAN_MODEL, "base_precision": "fp16_fast",
-        "quantization": "disabled", "load_device": "offload_device",
-        "attention_mode": attention_mode, "rms_norm_function": "default",
-        "block_swap_args": ["19", 0],
-    }
-    if use_compile:
-        # 与源项目一致的 torch.compile 设置
-        compile_node = {
-            "class_type": "WanVideoTorchCompileSettings",
-            "inputs": {
-                "backend": "inductor", "fullgraph": False, "mode": "default",
-                "dynamic": False, "dynamo_cache_size_limit": 64,
-                "compile_transformer_blocks_only": True,
-                "dynamo_recompile_limit": 128,
-                "force_parameter_static_shapes": False,
-                "allow_unmerged_lora_compile": False,
-            },
-        }
-        model_inputs["compile_args"] = ["110", 0]
-    else:
-        compile_node = None
-
-    prompt = {
-        # 1-2：加载视频 + 视频信息
-        "1": {"class_type": "VHS_LoadVideo", "inputs": _vhs_load_inputs(video_name)},
-        "2": {"class_type": "VHS_VideoInfo", "inputs": {"video_info": ["1", 3]}},
-        # 3：原视频缩放到最长边 832（round to 16）
-        "3": {"class_type": "LayerUtility: ImageScaleByAspectRatio V2",
-              "inputs": _image_scale_inputs(["1", 0], max_side)},
-        # 4-5：加载 mask 视频并缩放到同样尺寸
-        "4": {"class_type": "VHS_LoadVideoPath", "inputs": _vhs_load_inputs(mask_abspath)},
-        "5": {"class_type": "LayerUtility: ImageScaleByAspectRatio V2",
-              "inputs": _image_scale_inputs(["4", 0], max_side)},
-        # 6-7-8：mask 转 MASK → 膨胀 → 分块
-        "6": {"class_type": "ImageToMask", "inputs": {"image": ["5", 0], "channel": "red"}},
-        "7": {"class_type": "GrowMaskWithBlur", "inputs": {
-            "expand": int(grow), "incremental_expandrate": 0.0, "tapered_corners": True,
-            "flip_input": False, "blur_radius": 0.0, "lerp_alpha": 1.0,
-            "decay_factor": 1.0, "fill_holes": False, "mask": ["6", 0]}},
-        "8": {"class_type": "BlockifyMask", "inputs": {
-            "block_size": 32, "device": "cpu", "masks": ["7", 0]}},
-        # 9：取全帧 batch（帧数以视频信息为准）
-        "9": {"class_type": "GetImageRangeFromBatch", "inputs": {
-            "start_index": 0, "num_frames": ["2", 6], "images": ["3", 0]}},
-        # 10-11-12：构造 masked image（mask 区域填中性灰 0.5，其余保留原帧）
-        "10": {"class_type": "SolidMask", "inputs": {
-            "value": 0.5, "width": ["3", 3], "height": ["3", 4]}},
-        "11": {"class_type": "MaskToImage", "inputs": {"mask": ["10", 0]}},
-        "12": {"class_type": "ImageCompositeMasked", "inputs": {
-            "x": 0, "y": 0, "resize_source": False,
-            "destination": ["9", 0], "source": ["11", 0], "mask": ["8", 0]}},
-        "13": {"class_type": "MaskToImage", "inputs": {"mask": ["8", 0]}},
-        # 14：加载 Wan VAE
-        "14": {"class_type": "WanVideoVAELoader", "inputs": {
-            "model_name": WAN_VAE, "precision": "bf16"}},
-        # 15-16：分别编码 masked image 和 mask
-        "15": {"class_type": "WanVideoEncode", "inputs": _wan_encode_inputs(["14", 0], ["12", 0])},
-        "16": {"class_type": "WanVideoEncode", "inputs": _wan_encode_inputs(["14", 0], ["13", 0])},
-        # 17：组合成 MiniMax Remover embeds
-        "17": {"class_type": "WanVideoMiniMaxRemoverEmbeds", "inputs": {
-            "width": ["3", 3], "height": ["3", 4], "num_frames": ["2", 6],
-            "latents": ["15", 0], "mask_latents": ["16", 0]}},
-        # 19-20：block swap + 加载 transformer（注意力后端可配）
-        "19": {"class_type": "WanVideoBlockSwap", "inputs": {
-            "blocks_to_swap": int(blocks_to_swap), "offload_img_emb": False,
-            "offload_txt_emb": False, "use_non_blocking": False,
-            "vace_blocks_to_swap": 0, "prefetch_blocks": 0,
-            "block_swap_debug": False}},
-        "20": {"class_type": "WanVideoModelLoader", "inputs": model_inputs},
-        # 21-22：EnhanceAVideo + ContextOptions
-        "21": {"class_type": "WanVideoEnhanceAVideo", "inputs": {
-            "weight": 2.0, "start_percent": 0.0, "end_percent": 1.0}},
-        "22": {"class_type": "WanVideoContextOptions", "inputs": {
-            "context_schedule": "uniform_standard", "context_frames": int(context_frames),
-            "context_stride": 4, "context_overlap": 30,
-            "freenoise": True, "verbose": False, "fuse_method": "linear"}},
-        # 23：采样（6步 dpm++_sde，cfg=1 shift=3）
-        "23": {"class_type": "WanVideoSampler", "inputs": {
-            "steps": int(steps), "cfg": 1.0, "shift": 3.0,
-            "seed": int(seed), "force_offload": False,
-            "scheduler": "dpm++_sde", "riflex_freq_index": 0,
-            "denoise_strength": 1.0, "batched_cfg": False,
-            "rope_function": "comfy", "start_step": 0, "end_step": -1,
-            "add_noise_to_samples": False,
-            "model": ["20", 0], "image_embeds": ["17", 0],
-            "feta_args": ["21", 0], "context_options": ["22", 0]}},
-        # 24：解码
-        "24": {"class_type": "WanVideoDecode", "inputs": {
-            "enable_vae_tiling": False,
-            "tile_x": 272, "tile_y": 272,
-            "tile_stride_x": 144, "tile_stride_y": 128,
-            "normalization": "default",
-            "vae": ["14", 0], "samples": ["23", 0]}},
-        # 25：合成视频（不带音频，避免无音轨视频在 VHS 提取音频时报错）
-        "25": {"class_type": "VHS_VideoCombine", "inputs": {
-            "frame_rate": ["2", 0], "loop_count": 0,
-            "filename_prefix": prefix, "format": "video/h264-mp4",
-            "pix_fmt": "yuv420p", "crf": 19, "save_metadata": False,
-            "trim_to_audio": False, "pingpong": False, "save_output": True,
-            "images": ["24", 0]}},
-    }
-    if upscale_model:
-        # 解码后做 AI 超分，再缩回原视频分辨率（orig_longest），兼顾“原分辨率 + 清晰度”
-        target_side = int(orig_longest) if orig_longest else int(max_side)
-        prompt["200"] = {"class_type": "UpscaleModelLoader",
-                         "inputs": {"model_name": upscale_model}}
-        prompt["201"] = {"class_type": "ImageUpscaleWithModel",
-                         "inputs": {"upscale_model": ["200", 0], "image": ["24", 0]}}
-        prompt["202"] = {"class_type": "LayerUtility: ImageScaleByAspectRatio V2",
-                         "inputs": _image_scale_inputs(["201", 0], target_side)}
-        prompt["25"]["inputs"]["images"] = ["202", 0]
-
-    if compile_node is not None:
-        prompt["110"] = compile_node
-    return prompt, "25"
-
-
-# ----------------------------------------------------------------------------
-# 实时任务日志 / 进度 基础设施
-# ----------------------------------------------------------------------------
-# 统一输出元组顺序 (被所有生成器 handler 复用):
-#   (task_log, task_progress, result_df(结果), status, mask_preview, step_md)
-def _pack(log_text, progress, ctx):
-    ctx = ctx or {}
-    return (
-        log_text,
-        progress,
-        ctx.get("result", []),
-        ctx.get("status", ""),
-        ctx.get("preview"),
-        ctx.get("step", "🟡 空闲"),
-    )
-
-
-class _Logger:
-    def __init__(self):
-        self.lines = []
-        self.start = time.time()
-
-    def add(self, msg):
-        ts = time.strftime("%H:%M:%S")
-        te = time.time() - self.start
-        self.lines.append(f"[{ts}] {msg}  (总 {te:.0f}s)")
-        return self.text()
-
-    def text(self):
-        return "\n".join(self.lines)
-
-
-def _detect_error(outputs):
-    st = outputs.get("status", {})
-    if isinstance(st, dict) and st.get("status_str") == "error":
-        parts = []
-        for m in st.get("messages", []):
-            if isinstance(m, list) and len(m) > 1 and isinstance(m[1], dict):
-                parts.append(str(m[1].get("message", "")))
-        parts = [p for p in parts if p]
-        return "ComfyUI 执行错误: " + " | ".join(parts) if parts else "ComfyUI 执行错误"
-    return None
-
-
-def _poll_until(prompt_id, timeout, log, phase_name, progress, ctx, holder):
-    """生成器：提交后轮询 /history，仅在「完成/出错/超时」时写日志；
-    轮询期间每 ~15s 记录一次心跳（保活连接，避免 ComfyUI/Gradio 超时断开），不刷等待秒数到主日志。
-    holder 用于回传最终 outputs；出错时置 holder['error']。"""
-    deadline = time.time() + timeout
-    while True:
-        if time.time() > deadline:
-            holder["error"] = f"{phase_name} 超时（{timeout}s）"
-            yield _pack(log.add(f"❌ {phase_name} 超时（{timeout}s）"), progress,
-                        {**ctx, "status": "❌ 失败"})
-            return
-        try:
-            hist = client._get_json("/history")
-        except Exception:
-            hist = {}
-        if prompt_id in hist:
-            outputs = hist[prompt_id]
-            err = _detect_error(outputs)
-            if err:
-                holder["error"] = err
-                yield _pack(log.add(f"❌ {err}"), progress,
-                            {**ctx, "status": "❌ 失败"})
-                return
-            holder["outputs"] = outputs
-            return  # 完成：由调用方写「完成（耗时 Xs）」日志，避免重复
-        time.sleep(2)
-
-
-# ----------------------------------------------------------------------------
-# 一键消除：点「开始任务」即在生成器内同步跑完「遮罩生成 → 消除 → 超分」，
-# 不再有后台队列/消费者，避免队列僵死导致后续任务不被处理。
-# ----------------------------------------------------------------------------
-
-
-def _result_rows(rows):
-    return [list(r) for r in rows]
-
-
-def _next_output_path(base_dir, base_name):
-    """返回 base_dir 下下一个未占用路径：base_name + 01/02/... .mp4（不覆盖已有）。
-
-    例：base_name='课程' 且目录已有 课程01.mp4 → 返回 课程02.mp4。"""
-    os.makedirs(base_dir, exist_ok=True)
-    pat = re.compile(re.escape(base_name) + r"(\d{2,})\.mp4$")
-    maxn = 0
-    for f in os.listdir(base_dir):
-        m = pat.match(f)
-        if m:
-            maxn = max(maxn, int(m.group(1)))
-    n = maxn + 1
-    return os.path.join(base_dir, f"{base_name}{n:02d}.mp4")
-
-
-def run_queue(tasks, log, progress_start, progress_end, ctx, attention_mode, use_compile,
-              upscale_model=None, out_dir=None, out_name=None, result_rows=None):
-    """生成器：依次处理队列中的任务（消除阶段）。实时 yield 步骤/进度/结果；
-    仅在步骤完成写一行日志（含该步耗时），任务结束写总耗时。
-    result_rows：若由调用方传入（如 _consume_loop 多任务消费），则复用该列表做跨任务累积，
-                 且本函数不再 yield 末尾「队列全部完成」收尾（交由调用方负责）；
-                 若为 None（手动批量调用），则自建并在末尾收尾。"""
-    total = len(tasks)
-    result_rows_passed = result_rows is not None
-    if result_rows is None:
-        result_rows = []
-    if total == 0:
-        yield _pack(log.add("队列为空，无需处理"),
-                    progress_end, {**ctx, "queue": [], "result": [],
-                                   "step": "🟡 空闲", "status": "⚠️ 队列为空"})
-        return
-    for idx, task in enumerate(tasks, 1):
-        p_start = progress_start + (progress_end - progress_start) * (idx - 1) / total
-        p_end = progress_start + (progress_end - progress_start) * idx / total
-        step_text = f"🟢 步骤 2/2：消除任务 {idx}/{total}（进行中 {int(p_start)}%）"
-        ctx = {**ctx, "result": _result_rows(result_rows), "step": step_text,
-               "status": "🔄 消除中"}
-        yield _pack(log.add(f"▶ 步骤 2/2：开始消除任务 {idx}/{total}"
-                            f"（遮罩 {task.get('mask_filename', '?')}）当前总进度 {int(p_start)}%"),
-                    p_start, ctx)
-        task_start = time.time()
-        # 超分模型缺失时优雅降级：跳过超分，直接输出生成分辨率
-        _up = upscale_model
-        if _up and not os.path.exists(
-                os.path.join(COMFY_ROOT, "models", "upscale_models", _up)):
-            log.add(f"⚠️ 超分模型 {_up} 未找到，跳过超分（输出将为生成分辨率）")
-            _up = None
-        try:
-            prefix = f"removed_{uuid.uuid4().hex[:8]}"
-            prompt, _ = build_removal_prompt(
-                task["comfy_name"], task["mask_abspath"], task["fps"],
-                task["steps"], 6, task["seed"], task["grow"],
-                task.get("blocks_to_swap", 40), task.get("context_frames", 81), prefix,
-                task.get("max_size", 832), attention_mode, use_compile,
-                _up, task.get("orig_longest"))
-            prompt_id = client.queue_prompt(prompt)
-        except Exception as e:
-            result_rows.append([idx, task.get("mask_filename", ""), f"出错: {e}", ""])
-            yield _pack(log.add(f"❌ 任务 {idx} 提交失败: {e}"),
-                        progress_start + (progress_end - progress_start) * idx / total,
-                        {**ctx, "result": _result_rows(result_rows),
-                         "step": f"🔴 步骤 2/2：任务 {idx}/{total} 失败"})
-            continue
-
-        holder = {}
-        for t in _poll_until(prompt_id, 3600, log, f"消除任务{idx}/{total}",
-                             progress_start + (progress_end - progress_start) * (idx - 0.5) / total,
-                             ctx, holder):
-            yield t
-        if holder.get("error"):
-            result_rows.append([idx, task.get("mask_filename", ""), f"失败: {holder['error']}", ""])
-            yield _pack(log.add(f"⚠️ 任务 {idx} 失败: {holder['error']}"),
-                        progress_start + (progress_end - progress_start) * idx / total,
-                        {**ctx, "result": _result_rows(result_rows),
-                         "step": f"🔴 步骤 2/2：任务 {idx}/{total} 失败"})
-            continue
-
-        outputs = holder.get("outputs")
-        videos = client.get_output_videos(outputs)
-        if not videos:
-            result_rows.append([idx, task.get("mask_filename", ""), "失败（无输出）", ""])
-            yield _pack(log.add(f"⚠️ 任务 {idx} 无输出"),
-                        progress_start + (progress_end - progress_start) * idx / total,
-                        {**ctx, "result": _result_rows(result_rows),
-                         "step": f"🔴 步骤 2/2：任务 {idx}/{total} 失败"})
-            continue
-
-        local = client.download_output(videos[0], os.path.join(WORK_DIR, "outputs"))
-        # 裁出目标帧数（= 原片帧数 + EXTRA_FRAMES）：为兼容 WanVideo 的 4k+1 约束，scale_video 已把
-        # 输入补齐到 >= (原帧数+EXTRA) 的最小 4k+1，模型会精确输出该帧数 M。
-        # 目标帧数 = M - pad，其中 pad 由 (原帧数+EXTRA) 反推得到（与 scale_video 公式一致），
-        # 因此成品 = (原帧数 + EXTRA) 帧，即末尾比原片多 EXTRA_FRAMES 帧。
-        # 裁好后把裁后文件覆盖 ComfyUI output/ 里的原始（补齐）副本，保证“output 目录”与“手动目录”完全一致。
-        try:
-            # 由目标帧数反推补帧数 pad（与 scale_video 中公式一致）
-            rf = int(task.get("target_frames") or 0)
-            pad = 0
-            if rf > 1 and (rf - 1) % 4 != 0:
-                m = 4 * ((rf - 1) // 4) + 1
-                if m < rf:
-                    m += 4
-                pad = m - rf
-            M = _count_frames_ffprobe(local)
-            if pad and M > pad:
-                target = M - pad
-                if target > 0:
-                    trimmed = local + ".trim.mp4"
-                    tcmd = [FFMPEG, "-y", "-i", local, "-frames:v", str(target),
-                            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-                            "-c:a", "copy", trimmed]
-                    subprocess.run(tcmd, check=True, capture_output=True)
-                    if os.path.exists(trimmed) and os.path.getsize(trimmed) > 0:
-                        os.replace(trimmed, local)
-                        log.add(f"ℹ️ 已裁出 {target} 帧（含末尾附加 {EXTRA_FRAMES} 帧）: 模型输出 {M} → {target}（去除补齐 {pad} 帧）")
-                    else:
-                        log.add(f"⚠️ 裁剪产物异常，保留原始 {M} 帧")
-            elif M:
-                log.add(f"ℹ️ 模型输出 {M} 帧，无需裁剪（已是目标帧数，含末尾附加 {EXTRA_FRAMES} 帧）")
-            # 同步 ComfyUI output/ 副本：用裁后 local 覆盖，确保两个文件夹帧数一致
-            comfy_out = _first_video_abspath(videos)
-            try:
-                if comfy_out and os.path.abspath(comfy_out) != os.path.abspath(local):
-                    shutil.copy2(local, comfy_out)
-                else:
-                    fb = os.path.join(OUTPUT_DIR, videos[0]["filename"])
-                    os.makedirs(OUTPUT_DIR, exist_ok=True)
-                    shutil.copy2(local, fb)
-                log.add("ℹ️ 已同步 output 目录副本（与手动目录一致）")
-            except Exception as e:
-                log.add(f"⚠️ 未能同步 output 目录副本: {e}")
-        except Exception as e:
-            log.add(f"⚠️ 帧数裁剪跳过（不影响出片）: {e}")
-        secs = int(time.time() - task_start)
-        # 复制到用户设置的「输出目录 / 文件名（自动加 01/02…）」
-        base_dir = out_dir or OUT_DIR
-        base_name = out_name or OUT_NAME
-        final_path = _next_output_path(base_dir, base_name)
-        try:
-            shutil.move(local, final_path)
-        except Exception:
-            shutil.copy2(local, final_path)
-        result_rows.append([idx, task.get("mask_filename", ""), "完成", final_path])
-        yield _pack(log.add(f"✅ 步骤 2/2：任务 {idx}/{total} 消除完成，耗时 {secs}s，总进度 {int(p_end)}%"),
-                    p_end,
-                    {**ctx, "result": _result_rows(result_rows),
-                     "step": f"✅ 步骤 2/2：任务 {idx}/{total} 完成（{secs}s，{int(p_end)}%）"})
-
-    if result_rows_passed:
-        # 由调用方（_consume_loop）负责整体收尾，这里不再重复 yield 完成日志
-        return
-    yield _pack(log.add(
-        f"🎉 队列全部完成，共 {total} 个任务，总耗时 {int(time.time() - log.start)}s"),
-        100, {**ctx, "result": _result_rows(result_rows),
-              "step": "🎉 全部完成", "status": "✅ 完成"})
-
-
-# ----------------------------------------------------------------------------
-# ComfyUI 提交 / 下载封装
-# ----------------------------------------------------------------------------
-def _first_video_abspath(videos):
-    if not videos:
-        return None
-    v = videos[0]
-    return os.path.join(OUTPUT_DIR, v.get("subfolder", ""), v["filename"])
-
-
-# ----------------------------------------------------------------------------
-# 回调函数（Gradio 事件）
+# 回调
 # ----------------------------------------------------------------------------
 def check_comfyui():
     try:
-        client._get_json("/system_stats")
-        return "✅ ComfyUI 已连接 (http://127.0.0.1:8188)"
+        vra.ComfyUIClient(COMFY_API).system_stats()
+        return f"ComfyUI 已连接 ({COMFY_API})"
     except Exception:
-        return "❌ 无法连接 ComfyUI，请先启动 ComfyUI 再使用本界面"
+        return f"无法连接 ComfyUI，请先启动 ComfyUI ({COMFY_API})"
 
 
 def on_load_paths():
-    """页面加载 / 点「自动检测」时：自动检测并填入路径配置；同时应用为全局变量。"""
     cr, ff, py, api = auto_detect_paths()
-    apply_paths(cr, ff, api, "", "removed")
-    return cr, ff, py, api, OUT_DIR, "removed"
+    return cr, ff, py, api, OUT_DIR, OUT_NAME
 
 
 def on_load_all():
-    """启动/重置时：优先用已保存的 settings.json 回填全部参数，缺失项自动检测；并应用全局路径。
-    返回顺序需与 demo.load 的 outputs 列表一致。"""
     cfg = load_settings()
     cr, ff, py, api = auto_detect_paths()
-    comfy_root = (cfg.get("comfy_root") or "").strip() or cr
-    ffmpeg = (cfg.get("ffmpeg") or "").strip() or ff
-    python = (cfg.get("python") or "").strip() or py
-    api_url = (cfg.get("api") or "").strip() or api
+    comfy_root = cfg.get("comfy_root") or cr
+    ffmpeg = cfg.get("ffmpeg") or ff
+    python = cfg.get("python") or py
+    api_url = cfg.get("api") or api
     out_dir = cfg.get("out_dir") or ""
-    out_name = (cfg.get("out_name") or "").strip() or "removed"
-    # 应用全局路径（OUT_DIR/OUT_NAME/FFMPEG 等供后续任务使用）
+    out_name = cfg.get("out_name") or "result"
     apply_paths(comfy_root, ffmpeg, api_url, out_dir, out_name)
-    return (
-        comfy_root, ffmpeg, python, api_url, out_dir, out_name,
-        int(cfg.get("max_size", 832)),
-        int(cfg.get("max_frames", 0)),
-        int(cfg.get("steps", 6)),
-        int(cfg.get("seed", -1)),
-        int(cfg.get("grow", 20)),
-        int(cfg.get("blocks_to_swap", 40)),
-        int(cfg.get("context_frames", 81)),
-        cfg.get("attention_mode", "sageattn"),
-        bool(cfg.get("use_compile", False)),
-        bool(cfg.get("use_upscale", True)),
-    )
+    get_qm()
+    return (comfy_root, ffmpeg, python, api_url, out_dir, out_name,
+            cfg.get("prompt_text", DEFAULT_PROMPT))
 
 
-def on_auto_save(comfy_root, ffmpeg, python, api, out_dir, out_name,
-                 max_size, max_frames, steps, seed, grow,
-                 blocks_to_swap, context_frames, attention_mode,
-                 use_compile, use_upscale):
-    """任一参数变更时自动把全部 UI 参数写入 settings.json（落盘即可，无需手动点保存）。
-    注意：此处只保存，不调用 apply_paths——路径类的全局应用由任务开始时
-    （on_video_upload / on_start_task）统一执行，避免每次击键都重连 ComfyUI。"""
-    try:
-        save_settings({
-            "comfy_root": comfy_root, "ffmpeg": ffmpeg, "python": python, "api": api,
-            "out_dir": out_dir, "out_name": out_name,
-            "max_size": int(max_size), "max_frames": int(max_frames),
-            "steps": int(steps), "seed": int(seed), "grow": int(grow),
-            "blocks_to_swap": int(blocks_to_swap), "context_frames": int(context_frames),
-            "attention_mode": attention_mode, "use_compile": bool(use_compile),
-            "use_upscale": bool(use_upscale),
-        })
-        return "✅ 参数已自动保存到 settings.json（下次启动自动读取）"
-    except Exception as e:
-        return f"⚠️ 自动保存失败: {e}"
+def on_auto_save(comfy_root, ffmpeg, python, api, out_dir, out_name, prompt_text):
+    save_settings({
+        "comfy_root": comfy_root, "ffmpeg": ffmpeg, "python": python, "api": api,
+        "out_dir": out_dir, "out_name": out_name, "prompt_text": prompt_text,
+    })
+    return "参数已自动保存到 settings.json"
 
 
-def on_video_upload(video_path, max_size, max_frames,
-                    comfy_root, ffmpeg, py_path, api, out_dir, out_name):
+def on_video_upload(video_path, comfy_root, ffmpeg, api, out_dir, out_name):
+    """上传后归档原片并做内部预处理；选帧与 SAM2 点选都基于同一份预处理视频。"""
     apply_paths(comfy_root, ffmpeg, api, out_dir, out_name)
+    get_qm()
     if not video_path:
-        return None, None, "请先上传视频", gr.update(maximum=0, value=0), None, [0, 0], 0
+        return None, None, "请先上传视频", gr.update(maximum=0, value=0), None, None, None, None
     try:
-        total, fps, ow, oh = read_video_meta(video_path)   # 原片尺寸
-        if total <= 0:
-            return None, None, "无法读取视频（格式不受支持？）", gr.update(maximum=0, value=0), None, [0, 0], 0
-        stable = os.path.join(WORK_DIR, f"upload_{uuid.uuid4().hex[:8]}.mp4")
-        stable, scaled, real_frames = scale_video(video_path, stable, int(max_size), int(max_frames))
-        _, fps, w, h = read_video_meta(stable)
-        frame0 = extract_frame(stable, 0)
-        tag = "（已缩放）" if scaled else ""
-        info = f"原片 {ow}×{oh} · 处理 {w}×{h} · 帧数 {real_frames} · {fps:.1f} fps {tag}"
-        return frame0, stable, info, gr.update(maximum=max(0, real_frames - 1), value=0), frame0, [ow, oh], real_frames
+        uid = uuid.uuid4().hex[:10]
+        ext = os.path.splitext(video_path)[1] or ".mp4"
+        orig_saved = os.path.join(WORK_DIR, "prep", f"orig_{uid}{ext}")
+        shutil.copy2(video_path, orig_saved)
+        prep_path = os.path.join(WORK_DIR, "prep", f"prep_{uid}.mp4")
+        info = vp.prepare_video(orig_saved, prep_path, FFMPEG, FFPROBE,
+                                max_side=FIX_MAX_SIDE, max_frames=FIX_MAX_FRAMES)
+        frame0 = vp.extract_frame(prep_path, 0)
+        o = info["orig"]
+        txt = (f"原片 {o['width']}×{o['height']} · {o['frames']} 帧 · "
+               f"{o['fps']:.2f}fps · {'有' if o['has_audio'] else '无'}音轨")
+        return (frame0, prep_path, txt,
+                gr.update(maximum=max(0, info["prep"]["frames"] - 1), value=0),
+                frame0, info, o, orig_saved)
     except Exception as e:
-        return None, None, f"读取失败: {e}", gr.update(maximum=0, value=0), None, [0, 0], 0
+        return None, None, f"预处理失败: {e}", gr.update(maximum=0, value=0), None, None, None, None
 
 
-def on_frame_select(video_path, frame_idx):
-    if not video_path:
+def on_frame_select(prep_path, frame_idx):
+    if not prep_path:
         return None, [], [], None
-    frame = extract_frame(video_path, frame_idx)
+    frame = vp.extract_frame(prep_path, frame_idx)
     return frame, [], [], frame
 
 
@@ -836,251 +232,296 @@ def on_point_click(evt: gr.SelectData, clean_frame, mode, pos_points, neg_points
     if clean_frame is None:
         return clean_frame, pos_points, neg_points
     x, y = evt.index
-    if mode == "正面点（要移除）":
-        pos_points = pos_points + [[x, y]]
+    if mode == "正面点（要移除/重绘）":
+        pos_points = pos_points + [[int(x), int(y)]]
     else:
-        neg_points = neg_points + [[x, y]]
-    annotated = draw_points(clean_frame, pos_points, neg_points)
-    return annotated, pos_points, neg_points
+        neg_points = neg_points + [[int(x), int(y)]]
+    return draw_points(clean_frame, pos_points, neg_points), pos_points, neg_points
 
 
 def on_clear_points(clean_frame):
-    if clean_frame is None:
-        return clean_frame, [], []
-    return clean_frame, [], []
+    return (clean_frame, [], []) if clean_frame is not None else (None, [], [])
 
 
 def on_undo_point(clean_frame, mode, pos_points, neg_points):
     if clean_frame is None:
         return clean_frame, pos_points, neg_points
-    if mode == "正面点（要移除）" and pos_points:
+    if mode == "正面点（要移除/重绘）" and pos_points:
         pos_points = pos_points[:-1]
     elif neg_points:
         neg_points = neg_points[:-1]
-    annotated = draw_points(clean_frame, pos_points, neg_points)
-    return annotated, pos_points, neg_points
+    return draw_points(clean_frame, pos_points, neg_points), pos_points, neg_points
 
 
-# —— 一键开始任务：自动生成遮罩 → 入队 → 自动开始消除队列 ——
-def on_start_task(video_path, frame_idx, pos_points, neg_points,
-                  steps, seed, grow, blocks_to_swap, context_frames, max_size,
-                  attention_mode, use_compile, use_upscale, orig_wh, stable_frames,
-                  comfy_root, ffmpeg, py_path, api, out_dir, out_name):
+def _task_rows():
+    rows = []
+    for t in get_qm().list_tasks():
+        rows.append([
+            t["id"], t["type_label"], t["status_label"], t["phase"],
+            t["progress"], t["elapsed"], os.path.basename(t.get("output_path") or ""),
+        ])
+    return rows
+
+
+def _selected_log(selected_id):
+    qm = get_qm()
+    return qm.get_log_text(selected_id.strip()) if selected_id and selected_id.strip() else qm.get_log_text()
+
+
+def _base_params(prep_path, orig_path, prep_info, orig_info,
+                 comfy_root, ffmpeg, out_dir, out_name, api):
     apply_paths(comfy_root, ffmpeg, api, out_dir, out_name)
-    log = _Logger()
-    if not video_path:
-        yield _pack(log.add("❌ 请先上传视频"),
-                    0, {"result": [], "status": "❌ 缺少视频",
-                        "queue": [], "step": "🔴 缺少视频"})
-        return
-    if not pos_points:
-        yield _pack(log.add("❌ 请先点选至少一个正面点（要移除的物体）"),
-                    0, {"result": [], "status": "❌ 缺少点",
-                        "queue": [], "step": "🔴 缺少点"})
-        return
-
-    ctx_base = {"result": [], "queue": [], "preview": None}
-    yield _pack(log.add("▶ 开始任务：自动生成遮罩 → 消除（含 AI 超分）；单视频串行处理，完成后可再点「开始任务」处理下一个。"),
-                3, {**ctx_base, "step": "🟡 步骤 1/2：准备中（3%）", "status": "🔄 初始化"})
-
-    # ---- 步骤 1：自动生成遮罩 ----
-    try:
-        _, fps, _, _ = read_video_meta(video_path)
-        comfy_name = client.upload_video(video_path)
-        prefix = f"mask_{uuid.uuid4().hex[:8]}"
-        mprompt, _ = build_mask_prompt(
-            comfy_name, pos_points, neg_points, frame_idx, fps, prefix)
-    except Exception as e:
-        yield _pack(log.add(f"❌ 准备遮罩失败: {e}"),
-                    0, {**ctx_base, "step": "🔴 步骤 1/2 失败", "status": "❌ 失败"})
-        return
-
-    yield _pack(log.add("▶ 步骤 1/2：生成遮罩（SAM2 前向+后向跟踪整段视频）…（10%）"),
-                10, {**ctx_base, "step": "🟡 步骤 1/2：生成遮罩（SAM2）（10%）", "status": "🔄 生成遮罩"})
-
-    mask_start = time.time()
-    try:
-        prompt_id = client.queue_prompt(mprompt)
-    except Exception as e:
-        yield _pack(log.add(f"❌ 提交遮罩任务失败: {e}"),
-                    0, {**ctx_base, "step": "🔴 步骤 1/2 失败", "status": "❌ 失败"})
-        return
-
-    holder = {}
-    for t in _poll_until(prompt_id, 1200, log, "遮罩生成", 45,
-                         {**ctx_base, "step": "🟡 步骤 1/2：生成遮罩（SAM2）（45%）", "status": "🔄 生成遮罩"},
-                         holder):
-        yield t
-    if holder.get("error"):
-        yield _pack(log.add("⛔ 任务中止（遮罩生成失败）"),
-                    45, {**ctx_base, "step": "🔴 步骤 1/2 失败", "status": "❌ 失败"})
-        return
-
-    outputs = holder.get("outputs")
-    videos = client.get_output_videos(outputs)
-    if not videos:
-        yield _pack(log.add("❌ 遮罩生成失败（无输出），请检查 ComfyUI 控制台"),
-                    45, {**ctx_base, "step": "🔴 步骤 1/2 失败", "status": "❌ 失败"})
-        return
-
-    mask_secs = int(time.time() - mask_start)
-    mask_abspath = _first_video_abspath(videos)
-    ow, oh = (list(orig_wh) + [0, 0])[:2]
-    orig_longest = max(int(ow), int(oh)) if (ow and oh) else None
-    task = {
-        "video_path": video_path,
-        "comfy_name": comfy_name,
-        "fps": fps,
-        "mask_abspath": mask_abspath,
-        "mask_filename": videos[0]["filename"],
-        "frame_index": int(frame_idx),
-        "steps": int(steps),
-        "seed": int(seed),
-        "grow": int(grow),
-        "blocks_to_swap": int(blocks_to_swap),
-        "context_frames": int(context_frames),
-        "max_size": int(max_size),
-        "orig_w": int(ow), "orig_h": int(oh), "orig_longest": orig_longest,
-        "target_frames": (int(stable_frames) + EXTRA_FRAMES) if stable_frames else None,
+    p = prep_info["prep"]
+    o = orig_info or prep_info["orig"]
+    return {
+        "video_path": orig_path,
+        "stable_path": prep_path,
+        "width": int(p["width"]),
+        "height": int(p["height"]),
+        "num_frames": int(p["frames"]),
+        "fps": 24.0,
+        "orig_frames": int(o["frames"]),
+        "orig_fps": float(o["fps"]),
+        "orig_w": int(o["width"]),
+        "orig_h": int(o["height"]),
+        "pad_frames": int(prep_info.get("pad_frames", 0)),
+        "comfy_root": COMFY_ROOT,
+        "ffmpeg": FFMPEG,
+        "ffprobe": FFPROBE,
+        "api": COMFY_API,
+        "out_dir": OUT_DIR,
+        "out_name": OUT_NAME,
     }
-    # ---- 步骤 2：直接单任务消除（不再入队，单视频串行处理）----
-    ctx = {"result": [], "queue": [], "preview": None,
-           "step": "🟡 步骤 2/2：消除中（50%）", "status": "🔄 消除中"}
-    yield _pack(log.add(
-        f"✅ 步骤 1/2 完成：遮罩已生成 {videos[0]['filename']}（耗时 {mask_secs}s），进入消除（进度 50%）"),
-        50, ctx)
+
+
+def on_start_mask(prep_path, orig_path, frame_idx, pos_points, neg_points, mask_grow,
+                  prep_info, orig_info, comfy_root, ffmpeg, out_dir, out_name, api):
+    """仅处理遮罩：SAM2 双向跟踪，生成遮罩视频供预览与选择。"""
+    if not prep_path or not os.path.isfile(prep_path):
+        return "请先上传视频", _task_rows(), _selected_log("")
+    if not pos_points:
+        return "请先点选至少一个正面点（要移除/重绘）", _task_rows(), _selected_log("")
+    if not prep_info:
+        return "缺少视频信息，请重新上传", _task_rows(), _selected_log("")
+    params = _base_params(prep_path, orig_path, prep_info, orig_info,
+                          comfy_root, ffmpeg, out_dir, out_name, api)
+    params.update({
+        "frame_index": int(frame_idx),
+        "pos_points": pos_points,
+        "neg_points": neg_points,
+        "mask_grow": max(0, int(mask_grow or 0)),
+    })
+    tid = get_qm().submit_mask(params)
+    return f"遮罩任务 {tid} 已加入队列，完成后可在下方预览并自行选择", _task_rows(), get_qm().get_log_text(tid)
+
+
+def on_add_repaint(prep_path, orig_path, mask_choice, prompt_text,
+                   prep_info, orig_info, comfy_root, ffmpeg, out_dir, out_name, api):
+    """使用已选择的遮罩加入重绘队列，不重复生成遮罩。"""
+    if not prep_path or not os.path.isfile(prep_path):
+        return "请先上传视频", _task_rows(), _selected_log("")
+    if not mask_choice or not os.path.isfile(mask_choice):
+        return "请先点「开始处理遮罩」并从下拉框中选择一个遮罩", _task_rows(), _selected_log("")
+    if not prep_info:
+        return "缺少视频信息，请重新上传", _task_rows(), _selected_log("")
+    params = _base_params(prep_path, orig_path, prep_info, orig_info,
+                          comfy_root, ffmpeg, out_dir, out_name, api)
+    params.update({
+        "mask_abspath": mask_choice,
+        "prompt_text": prompt_text or "",
+    })
+    tid = get_qm().submit_repaint(params)
+    return f"重绘任务 {tid} 已加入队列（仅处理所选遮罩区域）", _task_rows(), get_qm().get_log_text(tid)
+
+
+_last_mask_sig = None
+_last_output_seen = None
+
+
+def _refresh_queue(selected_id, mask_choice):
+    """定时刷新队列、日志、遮罩下拉框与预览、成品预览。"""
+    global _last_mask_sig, _last_output_seen
+    qm = get_qm()
+    rows = _task_rows()
+    log = _selected_log(selected_id)
+    tasks = qm.list_tasks()
+    running = [t for t in tasks if t["status"] == STATUS_RUNNING]
+    queued = [t for t in tasks if t["status"] == STATUS_QUEUED]
+    done = [t for t in tasks if t["status"] == STATUS_COMPLETED]
+    step = (f"处理中（{running[0]['type_label']}）：{running[0]['phase']} ({running[0]['progress']}%)"
+            if running else f"队列空闲（排队 {len(queued)} / 已完成 {len(done)}）")
+    progress = running[0]["progress"] if running else (100 if done else 0)
+
+    # 遮罩历史（用于「自行选择」）
+    history = qm.mask_history()
+    sig = tuple((m["id"], m["mask_abspath"]) for m in history)
+    choices = [(m["label"], m["mask_abspath"]) for m in history]
+    if sig != _last_mask_sig:
+        _last_mask_sig = sig
+        keep = mask_choice if mask_choice in [c[1] for c in choices] else (choices[0][1] if choices else None)
+        choice_update = gr.update(choices=choices, value=keep)
+        active_mask = keep
+    else:
+        choice_update = gr.update()
+        active_mask = mask_choice or (choices[0][1] if choices else None)
+
+    if active_mask and os.path.isfile(active_mask):
+        mask_upd = gr.update(value=active_mask)
+    else:
+        mask_upd = gr.update()
+
+    # 成品预览：只取重绘任务的输出
+    out_val = gr.update()
+    repaint_done = [t for t in done if t.get("task_type") == "repaint" and t.get("output_path")]
+    if repaint_done:
+        new_out = repaint_done[0]["output_path"]
+        if new_out != _last_output_seen and os.path.isfile(new_out):
+            _last_output_seen = new_out
+            out_val = gr.update(value=new_out)
+
+    mask_status = (f"已生成 {len(history)} 个遮罩，可在下方「已生成遮罩」中自行选择"
+                   if history else "尚未生成遮罩：点选正负面点后点「开始处理遮罩」")
+    return rows, log, step, progress, out_val, mask_upd, choice_update, mask_status
+
+
+def on_select_mask(mask_path):
+    return gr.update(value=mask_path) if mask_path and os.path.isfile(mask_path) else gr.update(value=None)
+
+
+def on_queue_action(action, selected_id, mask_choice):
+    qm = get_qm()
+    tid = (selected_id or "").strip()
+    msg = ""
+    if action == "cancel":
+        msg, _ = qm.cancel(tid) if tid else ("请先选择任务 ID", False)
+    elif action == "retry":
+        msg, _ = qm.retry(tid) if tid else ("请先选择任务 ID", False)
+    elif action == "remove":
+        msg, _ = qm.remove(tid) if tid else ("请先选择任务 ID", False)
+    elif action == "clear":
+        msg = f"已清空 {qm.clear_finished()} 条已结束记录"
+    rows, log, step, progress, out_val, mask_upd, choice_update, mask_status = _refresh_queue("", mask_choice)
+    return msg, rows, log, step, progress, out_val, mask_upd, choice_update, mask_status
+
+
+def on_select_task(evt: gr.SelectData):
     try:
-        for t in run_queue([task], log, 50, 100, ctx, attention_mode, use_compile,
-                           UPSCALE_MODEL if use_upscale else None, OUT_DIR, OUT_NAME):
-            yield t
-    except Exception as e:
-        yield _pack(log.add(f"❌ 消除阶段失败: {e}"),
-                    100, {**ctx, "step": "🔴 步骤 2/2 失败", "status": "❌ 失败"})
-
-
-def on_clear_all():
-    # 清空日志/进度/结果
-    return ("", 0, [], "", None, "🟡 空闲")
+        return str(_task_rows()[evt.index[0]][0])
+    except Exception:
+        return ""
 
 
 # ----------------------------------------------------------------------------
-# 界面布局
+# 界面
 # ----------------------------------------------------------------------------
 def build_ui():
-    with gr.Blocks(title="视频物体消除", theme=gr.themes.Soft()) as demo:
-        gr.Markdown("# 视频移动物体消除（一键流程）\n"
-                    "上传视频 → 选一帧 → 在帧上点选 **绿色=要移除** / **红色=要保留** → "
-                    "点 **🚀 开始任务**：自动完成「生成遮罩 → 消除（含超分）」。"
-                    "右侧实时显示「当前步骤 / 进度 / 每步耗时 / 总耗时」。")
-
+    blocks_kw = {"title": "MiniMax H3 局部重绘控制台"}
+    if GRADIO_MAJOR < 6:
+        blocks_kw["theme"] = gr.themes.Soft()
+    with gr.Blocks(**blocks_kw) as demo:
+        gr.Markdown(
+            "# MiniMax H3 局部重绘 / 物体移除\n"
+            "上传视频 → 选帧点选 **绿色=移除/重绘**、**红色=保留** → "
+            "**开始处理遮罩**（仅生成遮罩并预览）→ 从已生成遮罩中**自行选择**，填写提示词 → "
+            "加入重绘队列（仅裁剪遮罩区域采样并贴回原帧）。"
+        )
         status = gr.Markdown()
 
-        with gr.Accordion("⚙️ 路径与输出设置（启动自动检测，可手动修改）", open=False):
-            gr.Markdown("启动时会**自动读取已保存设置**（settings.json），不存在则自动检测并填入下方路径；"
-                        "修改任意参数会**自动保存**（路径/视频参数/消除参数全部保存）到 settings.json，下次启动自动生效；无需手动点保存。"
-                        "「输出文件名」留空或填如 `课程`，生成时自动在尾部加 `01 / 02 / 03…`（如 `课程01.mp4`）。")
+        with gr.Accordion("⚙️ 路径与输出设置", open=False):
+            gr.Markdown("修改任意参数会自动保存到 settings.json；输出文件名会自动追加 01/02/03… 防止覆盖。")
             with gr.Row():
-                comfy_root_box = gr.Textbox(label="ComfyUI 根目录",
-                                            placeholder="如 E:\\Ordrnary\\ComfyUI-aki-v3\\ComfyUI")
-                ffmpeg_box = gr.Textbox(label="ffmpeg 路径", placeholder="留空=使用 PATH 中的 ffmpeg")
+                comfy_root_box = gr.Textbox(label="ComfyUI 根目录")
+                ffmpeg_box = gr.Textbox(label="ffmpeg 路径")
             with gr.Row():
-                python_box = gr.Textbox(label="Python 解释器（当前运行 Gradio 的 python）",
-                                        placeholder="留空=自动检测")
-                api_box = gr.Textbox(label="ComfyUI 地址", value="http://127.0.0.1:8188")
+                python_box = gr.Textbox(label="Python 解释器")
+                api_box = gr.Textbox(label="ComfyUI 地址")
             with gr.Row():
-                out_dir_box = gr.Textbox(label="最终视频输出目录",
-                                        placeholder="留空=ComfyUI/gradio_workspace/outputs")
-                out_name_box = gr.Textbox(label="输出文件名（自动加 01/02…）", value="removed")
+                out_dir_box = gr.Textbox(label="最终视频输出目录")
+                out_name_box = gr.Textbox(label="输出文件名")
             with gr.Row():
-                btn_detect = gr.Button("🔍 自动检测并填入路径")
-            with gr.Row():
-                path_status = gr.Markdown("💡 修改任意参数将**自动保存**到 settings.json，下次启动自动读取。")
+                btn_detect = gr.Button("自动检测并填入路径")
+            path_status = gr.Markdown("")
 
         with gr.Row():
-            # 左：上传 / 选帧 / 点选
-            with gr.Column(scale=1, min_width=300):
+            with gr.Column(scale=1, min_width=320):
                 video_in = gr.Video(label="1. 上传视频", sources=["upload"])
-                with gr.Row():
-                    max_size = gr.Slider(256, 1920, value=832, step=64,
-                                         label="视频最长边")
-                    max_frames = gr.Slider(0, 300, value=0, step=12,
-                                           label="最大帧数(0=不限)")
-                frame_slider = gr.Slider(minimum=0, maximum=0, value=0, step=1,
-                                         label="2. 选择帧", interactive=True)
+                frame_slider = gr.Slider(0, 1, value=0, step=1, label="2. 选择帧")
                 video_info = gr.Markdown("")
-                mode = gr.Radio(["正面点（要移除）", "负面点（保留）"],
-                                 value="正面点（要移除）", label="点选模式")
+                mode = gr.Radio(["正面点（要移除/重绘）", "负面点（保留）"],
+                                value="正面点（要移除/重绘）", label="点选模式")
                 with gr.Row():
                     btn_clear = gr.Button("清空点")
                     btn_undo = gr.Button("撤销上一个点")
-                gr.Markdown("提示：在右侧图像上点击添加点；绿=要移除，红=要保留。"
-                            "点「🚀 开始任务」即自动生成遮罩并消除（含超分），单视频串行处理；"
-                            "处理期间请勿重复点击同一视频。")
+                with gr.Row():
+                    mask_grow = gr.Number(
+                        label="遮罩扩散（像素，向外扩张覆盖边缘）",
+                        value=16, precision=0, minimum=0, maximum=128, step=4, scale=1)
+                    btn_mask = gr.Button("开始处理遮罩（仅遮罩 + 预览）",
+                                         variant="primary", size="lg", scale=2)
+                mask_status = gr.Markdown("尚未生成遮罩：点选正负面点后点「开始处理遮罩」")
 
-            # 中：选帧点选 + 一键开始
-            with gr.Column(scale=2, min_width=420):
-                frame_view = gr.Image(label="3. 在该帧上点选", type="numpy",
-                                      interactive=True, image_mode="RGB", height=460)
-                btn_start = gr.Button("🚀 开始任务（自动：生成遮罩 → 消除）",
-                                      variant="primary", size="lg")
-                mask_preview = gr.Video(label="遮罩预览（白色=要移除区域）")
+            with gr.Column(scale=2, min_width=440):
+                frame_view = gr.Image(label="3. 在该帧上点选（绿色=移除 / 红色=保留）",
+                                      type="numpy", interactive=True,
+                                      image_mode="RGB", height=460)
+                mask_preview = gr.Video(label="遮罩预览（白色=重绘区域）", interactive=False)
 
         with gr.Row():
-            # 右-上：当前步骤 + 进度 + 日志（固定高度可滚动）
-            with gr.Column(scale=2, min_width=420):
-                step_md = gr.Markdown("🟡 空闲", elem_classes=["step-md"])
-                task_progress = gr.Slider(0, 100, value=0, step=1,
-                                          label="任务进度 (%)", interactive=False)
-                task_log = gr.Textbox(
-                    label="任务日志（步骤流程 / 每步耗时 / 总耗时）",
-                    lines=16, max_lines=16, interactive=False,
-                    show_copy_button=True)
-            # 右-下：结果
-            with gr.Column(scale=2, min_width=420):
-                with gr.Row():
-                    result_df = gr.Dataframe(
-                        headers=["#", "遮罩文件", "状态", "输出路径"],
-                        label="消除结果", interactive=False, wrap=True)
-                    btn_clear_log = gr.Button("清空日志与结果")
+            with gr.Column(scale=1, min_width=320):
+                mask_choice = gr.Dropdown(label="4. 已生成遮罩（自行选择）",
+                                          choices=[], value=None, interactive=True)
+                prompt_text = gr.Textbox(
+                    label="5. 遮罩区域重绘提示词（输入英文描述效果通常更稳定）",
+                    lines=4, value=DEFAULT_PROMPT)
+                btn_add = gr.Button("➕ 加入重绘队列", variant="primary", size="lg")
+                queue_msg = gr.Markdown("")
+            with gr.Column(scale=2, min_width=360):
+                latest_output = gr.Video(label="最新成品", interactive=False)
 
-        with gr.Accordion("消除参数", open=False):
-            with gr.Row():
-                steps = gr.Slider(6, 12, value=6, step=1, label="推理步数")
-                seed = gr.Number(value=-1, label="随机种子(-1=随机)", precision=0)
-                grow = gr.Number(value=20, label="遮罩膨胀 px", precision=0)
-            with gr.Row():
-                blocks_to_swap = gr.Slider(0, 40, value=40, step=1, label="交换块数")
-                context_frames = gr.Slider(1, 128, value=81, step=1, label="上下文帧数")
-            with gr.Row():
-                # 本机实测仅 sageattn / sdpa 可用（flash_attn / sageattn_3 均未安装），
-                # 故仅暴露这两个；若后续安装对应包，可自行在 build_removal_prompt 扩展。
-                attention_mode = gr.Dropdown(
-                    ["sdpa", "sageattn"], value="sageattn",
-                    label="注意力后端（默认 sageattn，≈源项目，更快）")
-                use_compile = gr.Checkbox(
-                    value=False, label="启用 torch.compile（需先设 TORCHINDUCTOR_CACHE_DIR）")
-                use_upscale = gr.Checkbox(
-                    value=True, label="超分并调回原分辨率（RealESRGAN 2×，输出≈原片尺寸）")
+        with gr.Row():
+            with gr.Column(scale=3, min_width=500):
+                df_kw = {"headers": ["ID", "类型", "状态", "阶段", "进度%", "耗时s", "输出文件"],
+                         "label": "任务队列（点击行选中任务）", "interactive": False}
+                if GRADIO_MAJOR < 6:
+                    df_kw["wrap"] = True
+                queue_df = gr.Dataframe(**df_kw)
+                with gr.Row():
+                    selected_id = gr.Textbox(label="选中任务 ID", placeholder="点击上方表格行自动填入")
+                    btn_cancel = gr.Button("取消")
+                    btn_retry = gr.Button("重试")
+                    btn_remove = gr.Button("删除")
+                    btn_clear_finished = gr.Button("清空已结束")
+                step_md = gr.Markdown("队列空闲")
+                task_progress = gr.Slider(0, 100, value=0, step=1,
+                                          label="当前任务进度 (%)", interactive=False)
+                log_kw = {"label": "任务日志", "lines": 12, "max_lines": 12, "interactive": False}
+                if GRADIO_MAJOR < 6:
+                    log_kw["show_copy_button"] = True
+                else:
+                    log_kw["buttons"] = ["copy"]
+                task_log = gr.Textbox(**log_kw)
 
         state_video = gr.State()
         state_clean_frame = gr.State()
         state_pos = gr.State([])
         state_neg = gr.State([])
-        state_orig_wh = gr.State([0, 0])
-        state_stable_frames = gr.State(0)
+        state_prep_info = gr.State()
+        state_orig_info = gr.State()
+        state_orig_path = gr.State()
 
         demo.load(check_comfyui, outputs=status)
-        demo.load(
-            on_load_all,
-            outputs=[comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box,
-                     max_size, max_frames, steps, seed, grow, blocks_to_swap,
-                     context_frames, attention_mode, use_compile, use_upscale])
+        demo.load(on_load_all, outputs=[
+            comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box,
+            prompt_text])
+        demo.load(_refresh_queue, inputs=[selected_id, mask_choice], outputs=[
+            queue_df, task_log, step_md, task_progress, latest_output,
+            mask_preview, mask_choice, mask_status])
 
         video_in.change(
-            on_video_upload, inputs=[video_in, max_size, max_frames,
-                    comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box],
+            on_video_upload,
+            inputs=[video_in, comfy_root_box, ffmpeg_box, api_box, out_dir_box, out_name_box],
             outputs=[frame_view, state_video, video_info, frame_slider,
-                     state_clean_frame, state_orig_wh, state_stable_frames])
+                     state_clean_frame, state_prep_info, state_orig_info, state_orig_path])
 
         frame_slider.change(
             on_frame_select, inputs=[state_video, frame_slider],
@@ -1089,49 +530,51 @@ def build_ui():
         frame_view.select(
             on_point_click, inputs=[state_clean_frame, mode, state_pos, state_neg],
             outputs=[frame_view, state_pos, state_neg])
+        btn_clear.click(on_clear_points, inputs=[state_clean_frame],
+                        outputs=[frame_view, state_pos, state_neg])
+        btn_undo.click(on_undo_point, inputs=[state_clean_frame, mode, state_pos, state_neg],
+                       outputs=[frame_view, state_pos, state_neg])
 
-        btn_clear.click(
-            on_clear_points, inputs=[state_clean_frame],
-            outputs=[frame_view, state_pos, state_neg])
+        btn_mask.click(
+            on_start_mask,
+            inputs=[state_video, state_orig_path, frame_slider, state_pos, state_neg,
+                    mask_grow, state_prep_info, state_orig_info,
+                    comfy_root_box, ffmpeg_box, out_dir_box, out_name_box, api_box],
+            outputs=[mask_status, queue_df, task_log])
 
-        btn_undo.click(
-            on_undo_point, inputs=[state_clean_frame, mode, state_pos, state_neg],
-            outputs=[frame_view, state_pos, state_neg])
+        mask_choice.change(on_select_mask, inputs=[mask_choice], outputs=[mask_preview])
 
-        # —— 一键开始任务 ——
-        btn_start.click(
-            on_start_task,
-            inputs=[state_video, frame_slider, state_pos, state_neg,
-                    steps, seed, grow, blocks_to_swap, context_frames, max_size,
-                    attention_mode, use_compile, use_upscale, state_orig_wh,
-                    state_stable_frames,
-                    comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box],
-            outputs=[task_log, task_progress, result_df,
-                     status, mask_preview, step_md],
-            concurrency_limit=8)
+        btn_add.click(
+            on_add_repaint,
+            inputs=[state_video, state_orig_path, mask_choice, prompt_text,
+                    state_prep_info, state_orig_info,
+                    comfy_root_box, ffmpeg_box, out_dir_box, out_name_box, api_box],
+            outputs=[queue_msg, queue_df, task_log])
 
-        # （手动分步按钮「生成遮罩/入队/消除」已移除，统一走「开始任务」单视频串行流程）
+        queue_df.select(on_select_task, outputs=[selected_id])
+
+        for action, btn in (("cancel", btn_cancel), ("retry", btn_retry),
+                            ("remove", btn_remove), ("clear", btn_clear_finished)):
+            btn.click(
+                partial(on_queue_action, action),
+                inputs=[selected_id, mask_choice],
+                outputs=[queue_msg, queue_df, task_log, step_md, task_progress,
+                         latest_output, mask_preview, mask_choice, mask_status])
 
         btn_detect.click(
             on_load_paths,
             outputs=[comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box])
 
-        # 任一参数变更即自动保存到 settings.json（不需要手动点保存）
-        _auto_save_inputs = [comfy_root_box, ffmpeg_box, python_box, api_box, out_dir_box, out_name_box,
-                             max_size, max_frames, steps, seed, grow, blocks_to_swap,
-                             context_frames, attention_mode, use_compile, use_upscale]
+        _auto_save_inputs = [comfy_root_box, ffmpeg_box, python_box, api_box,
+                             out_dir_box, out_name_box, prompt_text]
         for _comp in _auto_save_inputs:
             _comp.change(on_auto_save, inputs=_auto_save_inputs, outputs=[path_status])
 
-        btn_clear_log.click(
-            on_clear_all, inputs=None,
-            outputs=[task_log, task_progress, result_df,
-                     status, mask_preview, step_md])
-
-        demo.css = """
-        .step-md { font-size: 1.05em; font-weight: 600; padding: 6px 10px;
-                   background: #f3f4f6; border-radius: 8px; }
-        """
+        gr.Timer(2).tick(
+            _refresh_queue, inputs=[selected_id, mask_choice],
+            outputs=[queue_df, task_log, step_md, task_progress, latest_output,
+                     mask_preview, mask_choice, mask_status])
+        gr.Timer(10).tick(check_comfyui, outputs=status)
 
     return demo
 
@@ -1139,6 +582,13 @@ def build_ui():
 if __name__ == "__main__":
     demo = build_ui()
     demo.queue()
-    demo.launch(server_name="127.0.0.1", server_port=7860,
-                inbrowser=True, show_error=True,
-                allowed_paths=[COMFY_ROOT])
+    launch_kw = {
+        "server_name": "127.0.0.1",
+        "server_port": 7860,
+        "inbrowser": True,
+        "show_error": True,
+        "allowed_paths": [COMFY_ROOT, WORK_DIR, OUT_DIR, PROJECT_ROOT],
+    }
+    if GRADIO_MAJOR >= 6:
+        launch_kw["theme"] = gr.themes.Soft()
+    demo.launch(**launch_kw)
