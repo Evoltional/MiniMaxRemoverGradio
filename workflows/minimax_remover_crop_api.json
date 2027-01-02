@@ -1,0 +1,56 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "crop_video.mp4",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "AnimateDiff"
+    }
+  },
+  "2": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "crop_mask.mp4",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1,
+      "format": "AnimateDiff"
+    }
+  },
+  "3": {
+    "class_type": "ImageToMask",
+    "inputs": {
+      "image": ["2", 0],
+      "channel": "red"
+    }
+  },
+  "4": {
+    "class_type": "MinimaxRemoverBMO",
+    "inputs": {
+      "images": ["1", 0],
+      "masks": ["3", 0],
+      "num_inference_steps": 12,
+      "iterations": 3,
+      "seed": 42,
+      "auto_download": false,
+      "vae_path": "E:/Ordrnary/ComfyUI-aki-v3/ComfyUI/models/minimax_vae",
+      "transformer_path": "E:/Ordrnary/ComfyUI-aki-v3/ComfyUI/models/minimax_transformer",
+      "scheduler_path": "E:/Ordrnary/ComfyUI-aki-v3/ComfyUI/models/minimax_scheduler"
+    }
+  },
+  "5": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["4", 0],
+      "filename_prefix": "MinimaxCrop/crop"
+    }
+  }
+}
